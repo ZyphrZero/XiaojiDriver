@@ -81,7 +81,7 @@ powershell.exe -NoProfile -STA -File .\scripts\xiaoji_gui_smoke.ps1
 
 发布任务在同一台 Windows runner 上从标签源码构建、测试、核对 SHA-256 并直接上传附件，无需跨任务下载构件。如果标签已推送但尚未发布，可从 `main` 执行 `gh workflow run driver-release.yml --ref main -f release_tag=v0.1.0` 来使用最新流程重跑；打包的源码仍是原标签，不需要删除或移动标签。
 
-Windows 驱动单独使用四段版本号：产品 `0.1.0` 包含的驱动版本为 `1.0.0.1`。打包时仍会检查 `driver/xiaoji.inf` 的 `DriverVer` 与驱动 DLL 文件版本一致。
+Windows 驱动单独使用四段版本号：产品 `0.2.0` 包含的驱动版本为 `1.0.0.2`。打包时仍会检查 `driver/xiaoji.inf` 的 `DriverVer` 与驱动 DLL 文件版本一致。
 
 发布附件分开提供：`xiaoji-cli-<版本>-win-x64.zip` 是独立管理命令；`xiaoji-driver-<版本>-win-x64-unsigned.zip` 是未签名驱动包；`xiaoji-client-sdk-<版本>-win-x64.zip` 是第三方调用库和示例。`SHA256SUMS.txt` 列出附件摘要，三者都不带 GUI、证书或微软 SDK/WDK 工具。**未签名驱动包不是可直接安装的正式驱动。**
 
