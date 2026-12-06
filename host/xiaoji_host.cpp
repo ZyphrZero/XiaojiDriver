@@ -89,6 +89,10 @@ static_assert(sizeof(InputAck) == 688, "input acknowledgement layout");
 static_assert(offsetof(InputAck, release) == 16, "input acknowledgement release offset");
 
 constexpr LONG kAckDelivered = 0x00000001;
+constexpr LONG kAckRelease = 0x00000002;
+constexpr ULONG kAckWatchEnded = 0x80000000u;
+constexpr wchar_t kOwnerPipeSddl[] =
+    L"O:BAD:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GR;;;LS)";
 
 // ABI 1 uses the first 8 bytes (modifiers, reserved, six usages). The driver
 // zero-extends short frames, so the appended bitmap is clear for old writers.
@@ -186,9 +190,9 @@ std::string Win32Message(DWORD error) {
 
 class SecurityDescriptor {
 public:
-    SecurityDescriptor() {
+    explicit SecurityDescriptor(const wchar_t* sddl = kSecuritySddl) {
         if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(
-                kSecuritySddl, SDDL_REVISION_1, &descriptor_, nullptr)) {
+                sddl, SDDL_REVISION_1, &descriptor_, nullptr)) {
             Fail("ConvertStringSecurityDescriptorToSecurityDescriptorW");
         }
         attributes_.nLength = sizeof(attributes_);
@@ -543,25 +547,148 @@ struct FrameReceipt {
     DWORD error{};
 };
 
+static std::wstring OwnerPipeName(const std::wstring& prefix, int index) {
+    if (prefix == L"Global\\Xiaoji") {
+        return L"\\\\.\\pipe\\XiaojiOwner" + std::to_wstring(index);
+    }
+    std::wstring tag = prefix;
+    for (wchar_t& ch : tag) {
+        if (ch == L'\\') ch = L'_';
+    }
+    return L"\\\\.\\pipe\\" + tag + L"Owner" + std::to_wstring(index);
+}
+
+// Server end of \\.\pipe\XiaojiOwner<N>. When this handle closes—including on
+// abnormal termination or Job Object kill—the UMDF2 worker runs OwnerGone and
+// delivers the pre-armed zero release frame from Global\XiaojiInputAck<N>.
+class OwnerPipe {
+public:
+    OwnerPipe(const std::wstring& prefix, int index, Clock::time_point deadline) {
+        std::unique_ptr<SecurityDescriptor> security;
+        if (prefix == L"Global\\Xiaoji") {
+            security = std::make_unique<SecurityDescriptor>(kOwnerPipeSddl);
+        }
+        const auto name = OwnerPipeName(prefix, index);
+        for (;;) {
+            handle_ = CreateNamedPipeW(
+                name.c_str(),
+                PIPE_ACCESS_OUTBOUND | FILE_FLAG_OVERLAPPED | FILE_FLAG_FIRST_PIPE_INSTANCE,
+                PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
+                1, 1, 1, 0,
+                security ? security->Get() : nullptr);
+            if (handle_ != INVALID_HANDLE_VALUE) break;
+            const DWORD error = GetLastError();
+            const DWORD wait = PollInterval(deadline, 10);
+            if ((error != ERROR_ACCESS_DENIED && error != ERROR_PIPE_BUSY) || !wait) {
+                SetLastError(error);
+                Fail("CreateNamedPipeW(" + Narrow(name) + ")");
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(wait));
+        }
+        overlapped_.hEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        if (!overlapped_.hEvent) {
+            const DWORD error = GetLastError();
+            CloseHandle(handle_);
+            SetLastError(error);
+            Fail("CreateEventW(owner pipe)");
+        }
+        if (!ConnectNamedPipe(handle_, &overlapped_)) {
+            const DWORD error = GetLastError();
+            if (error == ERROR_IO_PENDING) {
+                pending_ = true;
+            } else if (error != ERROR_PIPE_CONNECTED) {
+                CloseHandle(overlapped_.hEvent);
+                CloseHandle(handle_);
+                SetLastError(error);
+                Fail("ConnectNamedPipe(" + Narrow(name) + ")");
+            }
+        }
+    }
+
+    bool Connected() const {
+        if (!pending_) return true;
+        DWORD bytes = 0;
+        if (GetOverlappedResult(handle_, &overlapped_, &bytes, FALSE)) {
+            pending_ = false;
+            return true;
+        }
+        const DWORD error = GetLastError();
+        if (error == ERROR_IO_INCOMPLETE) return false;
+        SetLastError(error);
+        Fail("GetOverlappedResult(owner pipe)");
+    }
+
+    ~OwnerPipe() {
+        if (pending_) {
+            CancelIoEx(handle_, &overlapped_);
+            DWORD transferred = 0;
+            GetOverlappedResult(handle_, &overlapped_, &transferred, TRUE);
+        }
+        DisconnectNamedPipe(handle_);
+        CloseHandle(handle_);
+        CloseHandle(overlapped_.hEvent);
+    }
+
+    OwnerPipe(const OwnerPipe&) = delete;
+    OwnerPipe& operator=(const OwnerPipe&) = delete;
+
+private:
+    HANDLE handle_ = INVALID_HANDLE_VALUE;
+    mutable OVERLAPPED overlapped_{};
+    mutable bool pending_ = false;
+};
+
 class XiaojiDevice {
 public:
     explicit XiaojiDevice(int index, const std::wstring& prefix = L"Global\\Xiaoji")
-        : input_(prefix + L"Input" + std::to_wstring(index), sizeof(SharedInput)),
+        : index_(index),
+          prefix_(prefix),
+          input_(prefix + L"Input" + std::to_wstring(index), sizeof(SharedInput)),
           ack_(prefix + L"InputAck" + std::to_wstring(index), sizeof(InputAck)),
           ackEvent_(prefix + L"InputAckEvent" + std::to_wstring(index)),
           inputEvent_(prefix + L"InputEvent" + std::to_wstring(index)),
           inputView_(static_cast<SharedInput*>(input_.Data())),
           ackView_(static_cast<InputAck*>(ack_.Data())) {}
 
+    void ArmOwnerWatch(ULONG releaseBytes, Clock::time_point deadline) {
+        if (releaseBytes == 0 || releaseBytes > sizeof(ackView_->release[0].data))
+            throw std::invalid_argument("Invalid owner release report size.");
+        const LONG seq = (ackView_->releaseSeq & ~1L) + 2;
+        InterlockedExchange(&ackView_->releaseSeq, seq - 1);
+        MemoryBarrier();
+        ackView_->release[0].size = releaseBytes;
+        std::memset(ackView_->release[0].data, 0, sizeof(ackView_->release[0].data));
+        ackView_->releaseCount = 1;
+        MemoryBarrier();
+        InterlockedExchange(&ackView_->releaseSeq, seq);
+
+        owner_ = std::make_unique<OwnerPipe>(prefix_, index_, deadline);
+        while ((static_cast<ULONG>(ackView_->capabilities) & (static_cast<ULONG>(kAckRelease) | kAckWatchEnded))
+               == static_cast<ULONG>(kAckRelease)) {
+            const DWORD wait = PollInterval(deadline, 5);
+            if (!wait) throw std::runtime_error("Previous xiaoji owner watch did not finish closing in time.");
+            std::this_thread::sleep_for(std::chrono::milliseconds(wait));
+        }
+
+        InterlockedAnd(&ackView_->capabilities, ~static_cast<LONG>(kAckWatchEnded | kAckRelease));
+        HANDLE stop = OpenEventW(EVENT_MODIFY_STATE, FALSE,
+            (prefix_ + L"StopEvent" + std::to_wstring(index_)).c_str());
+        if (stop) {
+            SetEvent(stop);
+            CloseHandle(stop);
+        }
+    }
+
     bool WaitForDriver(int timeoutMs, const std::function<bool(DWORD)>& stop = {}) const {
         return WaitForDriver(Clock::now() + std::chrono::milliseconds(timeoutMs), stop);
     }
 
     bool WaitForDriver(Clock::time_point deadline, const std::function<bool(DWORD)>& stop = {}) const {
+        const LONG required = owner_ ? (kAckDelivered | kAckRelease) : kAckDelivered;
         for (;;) {
-            if ((ackView_->capabilities & kAckDelivered) != 0)
+            if ((ackView_->capabilities & required) == required && (!owner_ || owner_->Connected()))
                 return true;
-            auto wait = PollInterval(deadline, 25);
+            auto wait = PollInterval(deadline, 10);
             if (!wait) break;
             if (stop) { if (stop(wait)) return false; }
             else std::this_thread::sleep_for(std::chrono::milliseconds(wait));
@@ -649,12 +776,15 @@ private:
         if (receipt.failure) throw std::runtime_error(receipt.failure);
     }
 
+    int index_;
+    std::wstring prefix_;
     Section input_;
     Section ack_;
     Event ackEvent_;
     Event inputEvent_;
     SharedInput* inputView_;
     InputAck* ackView_;
+    std::unique_ptr<OwnerPipe> owner_;
 };
 
 LayoutVersion ReadStoredLayout(HKEY key, int index) {
@@ -1260,6 +1390,7 @@ class InputSession {
 public:
     InputSession(const InputEnvironment& env, uint32_t devices, uint32_t readyMs, uint32_t ackMs)
         : lock_(env.LockName().c_str()), ackMs_(ackMs) {
+        const auto deadline = Clock::now() + std::chrono::milliseconds(readyMs);
         for (int index : {0, 1}) {
             if (!(devices & (1u << index))) continue;
             if (!env.bound(index)) throw std::runtime_error("Requested xiaoji device is not installed.");
@@ -1269,8 +1400,8 @@ public:
             if (layout.version != LayoutVersion::current)
                 throw std::runtime_error("Cannot determine running HID layout: " + layout.detail);
             devices_[index] = std::make_unique<XiaojiDevice>(index, env.prefix);
+            devices_[index]->ArmOwnerWatch(index == 0 ? kKeyboardBytes : kMouseBytes, deadline);
         }
-        const auto deadline = Clock::now() + std::chrono::milliseconds(readyMs);
         for (const auto& device : devices_) if (device) device->WaitForDriver(deadline);
     }
 
@@ -1386,13 +1517,41 @@ static void ExpectResult(int actual, int expected, const char* detail = "") {
 class SessionPeer {
 public:
     SessionPeer(const std::wstring& prefix, int index)
-        : input_(prefix + L"Input" + std::to_wstring(index), sizeof(SharedInput)),
+        : prefix_(prefix),
+          index_(index),
+          expectedReleaseBytes_(index == 0 ? kKeyboardBytes : kMouseBytes),
+          input_(prefix + L"Input" + std::to_wstring(index), sizeof(SharedInput)),
           ack_(prefix + L"InputAck" + std::to_wstring(index), sizeof(InputAck)),
           inputEvent_(prefix + L"InputEvent" + std::to_wstring(index)),
-          ackEvent_(prefix + L"InputAckEvent" + std::to_wstring(index)) { Ready(true); }
+          ackEvent_(prefix + L"InputAckEvent" + std::to_wstring(index)),
+          stopEvent_(CreateEventW(nullptr, TRUE, FALSE, (prefix + L"StopEvent" + std::to_wstring(index)).c_str())),
+          quitEvent_(CreateEventW(nullptr, TRUE, FALSE, nullptr)),
+          readEvent_(CreateEventW(nullptr, TRUE, FALSE, nullptr)) {
+        if (!stopEvent_ || !quitEvent_ || !readEvent_) Fail("Create SessionPeer events");
+        Ready(true);
+        worker_ = std::thread([this] { WatchLoop(); });
+    }
 
-    void Ready(bool ready) { Receipt()->capabilities = ready ? kAckDelivered : 0; }
+    ~SessionPeer() {
+        SetEvent(quitEvent_);
+        if (worker_.joinable()) worker_.join();
+        CloseWatch();
+        if (readEvent_) CloseHandle(readEvent_);
+        if (quitEvent_) CloseHandle(quitEvent_);
+        if (stopEvent_) CloseHandle(stopEvent_);
+    }
+
+    void Ready(bool ready) {
+        ready_.store(ready);
+        if (ready) {
+            InterlockedOr(&Receipt()->capabilities, kAckDelivered);
+        } else {
+            InterlockedExchange(&Receipt()->capabilities, 0);
+        }
+    }
+
     ULONG Sequence() const { return Frame()->seqNo; }
+    unsigned WatchDisconnects() const { return disconnects_.load(); }
 
     template<size_t Size, typename Send>
     void Expect(const std::array<BYTE, Size>& report, Send send, bool acknowledge = true) {
@@ -1412,10 +1571,90 @@ public:
     }
 
 private:
+    void CloseWatch() {
+        if (pipe_ != INVALID_HANDLE_VALUE) {
+            CancelIoEx(pipe_, &overlapped_);
+            DWORD transferred = 0;
+            GetOverlappedResult(pipe_, &overlapped_, &transferred, TRUE);
+            CloseHandle(pipe_);
+            pipe_ = INVALID_HANDLE_VALUE;
+        }
+        ResetEvent(readEvent_);
+    }
+
+    void ConnectWatch() {
+        if (!ready_.load() || pipe_ != INVALID_HANDLE_VALUE) return;
+        if ((static_cast<ULONG>(Receipt()->capabilities) & kAckWatchEnded) != 0) return;
+        const auto name = OwnerPipeName(prefix_, index_);
+        HANDLE client = CreateFileW(name.c_str(), GENERIC_READ, 0, nullptr, OPEN_EXISTING, FILE_FLAG_OVERLAPPED, nullptr);
+        if (client == INVALID_HANDLE_VALUE) return;
+        const LONG s1 = Receipt()->releaseSeq;
+        MemoryBarrier();
+        const LONG count = Receipt()->releaseCount;
+        const ULONG size = Receipt()->release[0].size;
+        bool zeroed = (size == expectedReleaseBytes_);
+        for (ULONG pos = 0; zeroed && pos < size; ++pos) {
+            zeroed = (Receipt()->release[0].data[pos] == 0);
+        }
+        MemoryBarrier();
+        if (s1 == 0 || (s1 & 1) != 0 || s1 != Receipt()->releaseSeq || count != 1 || !zeroed) {
+            CloseHandle(client);
+            invalidRelease_.store(true);
+            return;
+        }
+        std::memset(&overlapped_, 0, sizeof(overlapped_));
+        ResetEvent(readEvent_);
+        overlapped_.hEvent = readEvent_;
+        pipe_ = client;
+        if (!ReadFile(pipe_, &readByte_, 1, nullptr, &overlapped_) && GetLastError() != ERROR_IO_PENDING) {
+            SetEvent(readEvent_);
+        }
+        InterlockedOr(&Receipt()->capabilities, kAckDelivered | kAckRelease);
+    }
+
+    void WatchLoop() {
+        for (;;) {
+            HANDLE waits[3] = {quitEvent_, stopEvent_, pipe_ != INVALID_HANDLE_VALUE ? readEvent_ : nullptr};
+            const DWORD count = pipe_ != INVALID_HANDLE_VALUE ? 3u : 2u;
+            const DWORD rc = WaitForMultipleObjects(count, waits, FALSE, 50);
+            if (rc == WAIT_OBJECT_0) return;
+            if (rc == WAIT_OBJECT_0 + 1) {
+                ResetEvent(stopEvent_);
+                if (pipe_ != INVALID_HANDLE_VALUE && WaitForSingleObject(readEvent_, 0) == WAIT_OBJECT_0) {
+                    CloseWatch();
+                    InterlockedOr(&Receipt()->capabilities, static_cast<LONG>(kAckWatchEnded));
+                    disconnects_.fetch_add(1);
+                }
+                ConnectWatch();
+            } else if (count == 3 && rc == WAIT_OBJECT_0 + 2) {
+                CloseWatch();
+                InterlockedOr(&Receipt()->capabilities, static_cast<LONG>(kAckWatchEnded));
+                disconnects_.fetch_add(1);
+            } else if (rc == WAIT_TIMEOUT && pipe_ == INVALID_HANDLE_VALUE) {
+                ConnectWatch();
+            }
+        }
+    }
+
     SharedInput* Frame() const { return static_cast<SharedInput*>(input_.Data()); }
     InputAck* Receipt() const { return static_cast<InputAck*>(ack_.Data()); }
+    std::wstring prefix_;
+    int index_;
+    ULONG expectedReleaseBytes_;
     Section input_, ack_;
     Event inputEvent_, ackEvent_;
+    HANDLE stopEvent_ = nullptr;
+    HANDLE quitEvent_ = nullptr;
+    HANDLE readEvent_ = nullptr;
+    HANDLE pipe_ = INVALID_HANDLE_VALUE;
+    OVERLAPPED overlapped_{};
+    BYTE readByte_ = 0;
+    std::atomic<bool> ready_{false};
+    std::atomic<bool> invalidRelease_{false};
+    std::atomic<unsigned> disconnects_{0};
+    std::thread worker_;
+public:
+    bool InvalidReleaseSeen() const { return invalidRelease_.load(); }
 };
 
 static void SessionTest() {
@@ -1517,7 +1756,14 @@ static void SessionTest() {
         ExpectResult(XiaojiSessionClose(session), 0);
     }).get();
     unchanged(keys, buttons + 2);
-    std::cout << "Private IPC session: full reports, publication, timeout, ownership and reopen OK; no desktop input.\n";
+    for (int tick = 0; tick < 50 && (keyboard.WatchDisconnects() < 4 || mouse.WatchDisconnects() < 3); ++tick) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    if (keyboard.InvalidReleaseSeen() || mouse.InvalidReleaseSeen() ||
+        keyboard.WatchDisconnects() != 4 || mouse.WatchDisconnects() != 3) {
+        throw std::runtime_error("Owner pipe watch or zero release frame check failed.");
+    }
+    std::cout << "Private IPC session: full reports, publication, timeout, owner pipe release and reopen OK; no desktop input.\n";
 }
 #endif
 }
